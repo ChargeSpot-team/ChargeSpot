@@ -472,6 +472,70 @@ def backup_worker():
 def download_backup():
     backup_db();return send_file(BACKUP,as_attachment=True,download_name='chargespot-backup.db')
 
+
+# Read-only, privacy-filtered database tools.
+DATABASE_TABLES = {
+    'users': 'id, role, payment_method, disabled',
+    'vehicles': 'id, user_id, connector, capacity',
+    'stations': 'id, name, location, price, archived',
+    'chargers': 'id, station_id, connector, status, archived',
+    'reservations': 'id, user_id, charger_id, start_at, end_at, status, amount, created_at, vehicle_id, rate',
+    'payments': 'id, reservation_id, amount, status, created_at',
+    'charging_sessions': 'id, reservation_id, started_at, ended_at, energy_kwh, total_cost',
+    'notifications': 'id, user_id, created_at',
+}
+
+@app.route('/admin/database')
+@admin_required
+def view_database():
+    table = request.args.get('table', 'stations')
+    if table not in DATABASE_TABLES:
+        abort(404)
+    page = max(1, request.args.get('page', 1, type=int))
+    with connect() as db:
+        counts = {t: db.execute('SELECT COUNT(*) FROM '+t).fetchone()[0] for t in DATABASE_TABLES}
+        page = min(page, max(1, (counts[table]+49)//50))
+        cur = db.execute('SELECT '+DATABASE_TABLES[table]+' FROM '+table+' ORDER BY id LIMIT 50 OFFSET ?', ((page-1)*50,))
+        columns = [c[0] for c in cur.description]
+        rows = cur.fetchall()
+    response = app.make_response(render_template('database.html', counts=counts, table=table, columns=columns, rows=rows, page=page))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+@app.route('/admin/database/export')
+@admin_required
+def export_database():
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    wb = Workbook()
+    wb.remove(wb.active)
+    with connect() as db:
+        db.execute('BEGIN')
+        for table, fields in DATABASE_TABLES.items():
+            ws = wb.create_sheet(table)
+            cur = db.execute('SELECT '+fields+' FROM '+table+' ORDER BY id')
+            ws.append([c[0] for c in cur.description])
+            for row in cur:
+                ws.append(list(row))
+                for cell in ws[ws.max_row]:
+                    if isinstance(cell.value, str):
+                        cell.data_type = 's'
+            for cell in ws[1]:
+                cell.font = Font(bold=True, color='FFFFFF')
+                cell.fill = PatternFill('solid', fgColor='117D69')
+            ws.freeze_panes = 'A2'
+            ws.auto_filter.ref = ws.dimensions
+            for col in ws.columns:
+                ws.column_dimensions[get_column_letter(col[0].column)].width = min(48, max(14, max(len(str(c.value or '')) for c in col)+2))
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    response = send_file(buf, as_attachment=True, download_name='chargespot-database.xlsx', mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 init_db()
 threading.Thread(target=expiry_worker,daemon=True).start()
 threading.Thread(target=backup_worker,daemon=True).start()
